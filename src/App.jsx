@@ -22,12 +22,48 @@ function formatDate(value) { return value ? new Intl.DateTimeFormat("cs-CZ").for
 function directionLabel(direction) { return direction === "round" ? "Tam i zpět" : direction === "back" ? "Pouze zpět" : "Pouze tam" }
 function styleFor(index) { return PERSON_STYLES[index % PERSON_STYLES.length] }
 
-async function api(path, { method="GET", token, body }={}) {
+let refreshPromise = null
+function decodeJwtExpiry(token) {
+  try { return JSON.parse(atob(token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/"))).exp * 1000 } catch { return 0 }
+}
+function readStoredSession() {
+  try { return JSON.parse(localStorage.getItem("travel-session") || "null") } catch { return null }
+}
+function storeSession(session) {
+  if (session) localStorage.setItem("travel-session", JSON.stringify(session))
+  else localStorage.removeItem("travel-session")
+  window.dispatchEvent(new CustomEvent("travel-session-changed", { detail: session }))
+}
+async function refreshStoredSession() {
+  if (refreshPromise) return refreshPromise
+  refreshPromise = (async () => {
+    const current = readStoredSession()
+    if (!current?.refresh_token) throw new Error("Platnost přihlášení vypršela. Přihlaste se prosím znovu.")
+    const response = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: "POST",
+      headers: { apikey: SUPABASE_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ refresh_token: current.refresh_token }),
+    })
+    const data = await response.json().catch(() => null)
+    if (!response.ok || !data?.access_token) {
+      storeSession(null)
+      throw new Error("Platnost přihlášení vypršela. Přihlaste se prosím znovu.")
+    }
+    storeSession(data)
+    return data
+  })().finally(() => { refreshPromise = null })
+  return refreshPromise
+}
+async function api(path, { method="GET", token, body, retry=true }={}) {
+  let activeToken = token
+  if (activeToken && decodeJwtExpiry(activeToken) - Date.now() < 60_000) {
+    activeToken = (await refreshStoredSession()).access_token
+  }
   const response = await fetch(`${SUPABASE_URL}${path}`, {
     method,
     headers: {
       apikey: SUPABASE_KEY,
-      Authorization: `Bearer ${token || SUPABASE_KEY}`,
+      Authorization: `Bearer ${activeToken || SUPABASE_KEY}`,
       "Content-Type": "application/json",
       Prefer: method === "POST" || method === "PATCH" ? "return=representation" : "return=minimal",
     },
@@ -36,10 +72,14 @@ async function api(path, { method="GET", token, body }={}) {
   const text = await response.text()
   let data = null
   if (text) { try { data = JSON.parse(text) } catch { data = text } }
+  const expired = response.status === 401 && /jwt|token|expired/i.test(`${data?.msg||""} ${data?.message||""} ${data?.error_description||""}`)
+  if (expired && retry && token) {
+    const renewed = await refreshStoredSession()
+    return api(path, { method, token: renewed.access_token, body, retry:false })
+  }
   if (!response.ok) throw new Error(data?.msg || data?.message || data?.error_description || "Požadavek se nepodařil.")
   return data
 }
-
 function getStoredSession() {
   const hash = new URLSearchParams(window.location.hash.replace(/^#/, ""))
   const accessToken = hash.get("access_token")
@@ -49,7 +89,7 @@ function getStoredSession() {
     localStorage.setItem("travel-session", JSON.stringify(recoverySession))
     return recoverySession
   }
-  try { return JSON.parse(localStorage.getItem("travel-session") || "null") } catch { return null }
+  return readStoredSession()
 }
 
 export default function App() {
@@ -76,6 +116,22 @@ export default function App() {
   const mondayOffset = (firstDay.getDay()+6)%7
   const daysInMonth = new Date(year, month+1, 0).getDate()
   const cells = Array.from({length:42}, (_,i) => { const d=i-mondayOffset+1; return d>=1 && d<=daysInMonth ? d : null })
+
+  useEffect(() => {
+    const sync = e => setSession(e.detail)
+    window.addEventListener("travel-session-changed", sync)
+    return () => window.removeEventListener("travel-session-changed", sync)
+  }, [])
+  useEffect(() => {
+    if (!session?.refresh_token || recoveryMode) return
+    const refresh = async () => { try { await refreshStoredSession() } catch { setSession(null) } }
+    const expiry = decodeJwtExpiry(session.access_token)
+    const delay = Math.max(5_000, expiry - Date.now() - 60_000)
+    const timer = setTimeout(refresh, delay)
+    const onVisible = () => { if (document.visibilityState === "visible" && decodeJwtExpiry(readStoredSession()?.access_token || "") - Date.now() < 60_000) refresh() }
+    document.addEventListener("visibilitychange", onVisible)
+    return () => { clearTimeout(timer); document.removeEventListener("visibilitychange", onVisible) }
+  }, [session?.access_token, session?.refresh_token, recoveryMode])
 
   async function loadData() {
     if (!session?.access_token) return
@@ -107,7 +163,7 @@ export default function App() {
   function togglePerson(id){ setSelectedPeople(cur=>cur.includes(id)?cur.filter(x=>x!==id):[...cur,id]) }
   function openForDate(date){ if(!isAdmin)return; setEditingTrip(null); setForm(cur=>({...cur,personId:cur.personId||people[0]?.id||"",date,purpose:"",amount:"",direction:"round"})); setShowTripForm(true) }
   function openEditTrip(trip){ if(!isAdmin)return; setEditingTrip(trip); setConfirmDelete(false); setForm({personId:trip.personId,date:trip.date,direction:trip.direction,purpose:trip.purpose||"",amount:String(trip.amount)}); setShowTripForm(true) }
-  function logout(){ localStorage.removeItem("travel-session"); setSession(null); setPeople([]); setTrips([]); setSelectedPeople([]); setRole(null) }
+  function logout(){ storeSession(null); setSession(null); setPeople([]); setTrips([]); setSelectedPeople([]); setRole(null) }
 
   async function submitTrip(e){
     e.preventDefault(); if(!isAdmin){setError("Tento účet má pouze oprávnění k náhledu.");return} setLoading(true); setError("")
@@ -147,18 +203,11 @@ export default function App() {
   }
 
   async function changePassword(e){
-    e.preventDefault()
-    const data=new FormData(e.currentTarget)
-    const password=String(data.get("password")||"")
-    const confirm=String(data.get("confirm")||"")
-    if(password.length<8){setError("Nové heslo musí mít alespoň 8 znaků.");return}
-    if(password!==confirm){setError("Zadaná hesla se neshodují.");return}
+    e.preventDefault(); const data=new FormData(e.currentTarget); const password=String(data.get("password")||""); const confirm=String(data.get("confirm")||"")
+    if(password.length<8){setError("Nové heslo musí mít alespoň 8 znaků.");return} if(password!==confirm){setError("Zadaná hesla se neshodují.");return}
     setLoading(true); setError("")
-    try {
-      await api("/auth/v1/user",{method:"PUT",token:session.access_token,body:{password}})
-      setShowPasswordForm(false)
-      alert("Heslo bylo úspěšně změněno.")
-    } catch(e){ setError(e.message) } finally { setLoading(false) }
+    try { await api("/auth/v1/user",{method:"PUT",token:session.access_token,body:{password}}); setShowPasswordForm(false); alert("Heslo bylo úspěšně změněno.") }
+    catch(e){setError(e.message)} finally{setLoading(false)}
   }
   function exportExcel(){
     if(!monthTrips.length){ setError("Pro vybraný měsíc nejsou žádné cesty k exportu."); return }
@@ -197,7 +246,7 @@ export default function App() {
       <Card><div className="flex flex-col gap-4 border-b p-5 md:flex-row md:items-center md:justify-between"><div className="flex items-center gap-2"><Button variant="outline" onClick={()=>shiftMonth(-1)}><ChevronLeft className="h-4 w-4"/></Button><h2 className="min-w-52 text-center text-lg font-semibold capitalize">{monthName.format(cursor)}</h2><Button variant="outline" onClick={()=>shiftMonth(1)}><ChevronRight className="h-4 w-4"/></Button></div><div className="flex flex-wrap gap-2">{people.map(p=>isAdmin?<button key={p.id} onClick={()=>togglePerson(p.id)} className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium ${selectedPeople.includes(p.id)?p.soft:"border-slate-200 bg-white text-slate-400"}`}><span className={`h-2.5 w-2.5 rounded-full ${p.color}`}/>{p.name}</button>:<span key={p.id} className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium ${p.soft}`}><span className={`h-2.5 w-2.5 rounded-full ${p.color}`}/>{p.name}</span>)}</div></div>
       <div className="w-full overflow-hidden"><div className="w-full"><div className="grid grid-cols-7 border-b bg-slate-50 text-center text-[10px] font-semibold uppercase text-slate-500 sm:text-xs">{["Po","Út","St","Čt","Pá","So","Ne"].map(d=><div key={d} className="px-0.5 py-2 sm:p-3">{d}</div>)}</div><div className="grid grid-cols-7">{cells.map((day,index)=>{const date=day?`${year}-${String(month+1).padStart(2,"0")}-${String(day).padStart(2,"0")}`:"";const dt=monthTrips.filter(t=>t.date===date);const today=date===isoDate(new Date());return <div key={index} onClick={()=>day&&openForDate(date)} className={`group min-w-0 min-h-[72px] border-b border-r p-1 sm:min-h-24 sm:p-1.5 md:min-h-32 md:p-2 ${day?(isAdmin?"cursor-pointer bg-white hover:bg-blue-50/50":"bg-white"):"bg-slate-50"}`}>{day&&<div className="mb-1 flex items-center justify-between sm:mb-2"><div className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] sm:h-7 sm:w-7 sm:text-sm ${today?"bg-blue-600 font-bold text-white":"text-slate-600"}`}>{day}</div>{isAdmin&&<Plus className="hidden h-4 w-4 text-blue-500 opacity-0 group-hover:opacity-100 sm:block"/>}</div>}<div className="space-y-1 sm:space-y-1.5">{dt.map(t=>{const p=people.find(x=>x.id===t.personId);return <motion.div key={t.id} onClick={e=>{e.stopPropagation();if(isAdmin)openEditTrip(t)}} className={`min-w-0 overflow-hidden rounded border px-0.5 py-1 text-[9px] leading-tight sm:rounded-lg sm:px-2 sm:py-2 sm:text-xs md:text-sm ${isAdmin?"cursor-pointer ":""}${p?.soft||"bg-slate-50"}`} title={`${p?.name||""} · ${directionLabel(t.direction)}`}><div className="hidden truncate font-semibold sm:block">{p?.name}</div><div className="truncate text-center font-bold sm:text-left">{money.format(Number(t.amount))}</div></motion.div>})}</div></div>})}</div></div></div></Card>
     </main>
-      {showPasswordForm&&<Modal close={()=>setShowPasswordForm(false)} title="Změnit heslo"><form onSubmit={changePassword} className="space-y-5"><p className="text-sm text-slate-500">Přihlášený účet: {session.user?.email}</p><Field label="Nové heslo"><Input name="password" type="password" minLength="8" autoComplete="new-password" required/></Field><Field label="Potvrdit nové heslo"><Input name="confirm" type="password" minLength="8" autoComplete="new-password" required/></Field>{error&&<p className="text-sm text-red-600">{error}</p>}<div className="flex justify-end gap-3"><Button variant="outline" onClick={()=>setShowPasswordForm(false)}>Zrušit</Button><Button type="submit" disabled={loading}>{loading?<Loader2 className="h-4 w-4 animate-spin"/>:<KeyRound className="h-4 w-4"/>}Změnit heslo</Button></div></form></Modal>}
+      {showPasswordForm&&<Modal close={()=>setShowPasswordForm(false)} title="Změnit heslo"><form onSubmit={changePassword} className="space-y-5"><Field label="Nové heslo"><Input name="password" type="password" minLength="8" required/></Field><Field label="Potvrdit nové heslo"><Input name="confirm" type="password" minLength="8" required/></Field>{error&&<p className="text-sm text-red-600">{error}</p>}<div className="flex justify-end gap-3"><Button variant="outline" onClick={()=>setShowPasswordForm(false)}>Zrušit</Button><Button type="submit" disabled={loading}>Změnit heslo</Button></div></form></Modal>}
       {isAdmin&&showPersonForm&&<Modal close={()=>setShowPersonForm(false)} title="Nový dojíždějící"><form onSubmit={addPerson} className="space-y-5"><Field label="Jméno"><Input autoFocus required value={newPerson} onChange={e=>setNewPerson(e.target.value)} placeholder="Např. Petr"/></Field><div className="flex justify-end gap-3"><Button variant="outline" onClick={()=>setShowPersonForm(false)}>Zrušit</Button><Button type="submit" disabled={loading}>Přidat</Button></div></form></Modal>}
       {isAdmin&&showTripForm&&<Modal close={()=>{setShowTripForm(false);setEditingTrip(null);setConfirmDelete(false)}} title={editingTrip?"Upravit cestu":"Nová cesta"}><form onSubmit={submitTrip} className="space-y-5"><div className="grid gap-5 sm:grid-cols-2"><Field label="Koho vezeš"><Select required value={form.personId} onChange={e=>setForm({...form,personId:e.target.value})}><option value="" disabled>Vyber osobu</option>{people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</Select></Field><Field label="Datum"><Input type="date" required value={form.date} onChange={e=>setForm({...form,date:e.target.value})}/></Field><Field label="Směr cesty"><Select value={form.direction} onChange={e=>setForm({...form,direction:e.target.value})}><option value="round">Tam i zpět</option><option value="there">Pouze tam</option><option value="back">Pouze zpět</option></Select></Field><Field label="Cestovné (Kč)"><Input type="number" min="0" required value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></Field></div><Field label="Poznámka"><Input value={form.purpose} onChange={e=>setForm({...form,purpose:e.target.value})}/></Field>{editingTrip&&confirmDelete&&<div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"><p className="font-semibold">Opravdu chcete tuto cestu smazat?</p><p className="mt-1">{formatDate(editingTrip.date)} · {directionLabel(editingTrip.direction)} · {money.format(Number(editingTrip.amount))}</p><div className="mt-3 flex gap-2"><Button variant="outline" onClick={()=>setConfirmDelete(false)}>Zrušit</Button><Button variant="danger" onClick={deleteTrip} disabled={loading}>Potvrdit smazání</Button></div></div>}<div className="flex flex-wrap justify-between gap-3"><div>{editingTrip&&!confirmDelete&&<Button variant="danger" onClick={()=>setConfirmDelete(true)}>Smazat</Button>}</div><div className="flex gap-3"><Button variant="outline" onClick={()=>{setShowTripForm(false);setEditingTrip(null);setConfirmDelete(false)}}>Zrušit</Button><Button type="submit" disabled={loading}>{editingTrip?"Uložit změny":"Uložit cestu"}</Button></div></div></form></Modal>}
   </div>
@@ -205,14 +254,14 @@ export default function App() {
 
 function LoginScreen({onLogin}){
   const [email,setEmail]=useState(""); const [password,setPassword]=useState(""); const [loading,setLoading]=useState(false); const [error,setError]=useState(""); const [message,setMessage]=useState(""); const [forgot,setForgot]=useState(false)
-  async function login(e){e.preventDefault();setLoading(true);setError("");setMessage("");try{const data=await api("/auth/v1/token?grant_type=password",{method:"POST",body:{email,password}});localStorage.setItem("travel-session",JSON.stringify(data));onLogin(data)}catch(err){setError(err.message)}finally{setLoading(false)}}
-  async function requestReset(e){e.preventDefault();setLoading(true);setError("");setMessage("");try{await api(`/auth/v1/recover?redirect_to=${encodeURIComponent(window.location.origin)}`,{method:"POST",body:{email}});setMessage("Pokud účet s tímto e-mailem existuje, poslali jsme odkaz pro obnovení hesla. Zkontrolujte také spam.")}catch(err){setError(err.message)}finally{setLoading(false)}}
-  return <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4"><Card className="w-full max-w-md p-6"><div className="mb-5 w-fit rounded-2xl bg-blue-600 p-3 text-white">{forgot?<KeyRound className="h-6 w-6"/>:<Car className="h-6 w-6"/>}</div><h1 className="text-2xl font-bold">{forgot?"Zapomenuté heslo":"Evidence cestovného"}</h1><p className="mb-5 mt-1 text-sm text-slate-500">{forgot?"Zadejte e-mail svého účtu a pošleme vám odkaz pro nastavení nového hesla.":"Přihlas se účtem vytvořeným v Supabase."}</p><form onSubmit={forgot?requestReset:login} className="space-y-4"><Field label="E-mail"><Input type="email" required value={email} onChange={e=>setEmail(e.target.value)}/></Field>{!forgot&&<Field label="Heslo"><Input type="password" required value={password} onChange={e=>setPassword(e.target.value)}/></Field>}{error&&<p className="text-sm text-red-600">{error}</p>}{message&&<p className="rounded-lg bg-emerald-50 p-3 text-sm text-emerald-700">{message}</p>}<Button type="submit" disabled={loading} className="w-full">{loading?<Loader2 className="h-4 w-4 animate-spin"/>:forgot?<KeyRound className="h-4 w-4"/>:<LogIn className="h-4 w-4"/>}{forgot?"Odeslat odkaz":"Přihlásit"}</Button><Button variant="ghost" className="w-full" onClick={()=>{setForgot(!forgot);setError("");setMessage("")}}>{forgot?"Zpět na přihlášení":"Zapomenuté heslo?"}</Button></form></Card></div>
+  async function login(e){e.preventDefault();setLoading(true);setError("");try{const data=await api("/auth/v1/token?grant_type=password",{method:"POST",body:{email,password}});storeSession(data);onLogin(data)}catch(err){setError(err.message)}finally{setLoading(false)}}
+  async function reset(e){e.preventDefault();setLoading(true);setError("");try{await api(`/auth/v1/recover?redirect_to=${encodeURIComponent(window.location.origin)}`,{method:"POST",body:{email}});setMessage("Pokud účet existuje, poslali jsme odkaz pro obnovení hesla.")}catch(err){setError(err.message)}finally{setLoading(false)}}
+  return <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4"><Card className="w-full max-w-md p-6"><h1 className="text-2xl font-bold">{forgot?"Zapomenuté heslo":"Evidence cestovného"}</h1><form onSubmit={forgot?reset:login} className="mt-5 space-y-4"><Field label="E-mail"><Input type="email" required value={email} onChange={e=>setEmail(e.target.value)}/></Field>{!forgot&&<Field label="Heslo"><Input type="password" required value={password} onChange={e=>setPassword(e.target.value)}/></Field>}{error&&<p className="text-sm text-red-600">{error}</p>}{message&&<p className="text-sm text-emerald-700">{message}</p>}<Button type="submit" disabled={loading} className="w-full">{loading?<Loader2 className="h-4 w-4 animate-spin"/>:forgot?<KeyRound className="h-4 w-4"/>:<LogIn className="h-4 w-4"/>}{forgot?"Odeslat odkaz":"Přihlásit"}</Button><Button variant="ghost" className="w-full" onClick={()=>{setForgot(!forgot);setError("");setMessage("")}}>{forgot?"Zpět na přihlášení":"Zapomenuté heslo?"}</Button></form></Card></div>
 }
 function RecoveryScreen({session,onDone}){
   const [loading,setLoading]=useState(false); const [error,setError]=useState("")
-  async function save(e){e.preventDefault();const data=new FormData(e.currentTarget);const password=String(data.get("password")||"");const confirm=String(data.get("confirm")||"");if(password.length<8){setError("Nové heslo musí mít alespoň 8 znaků.");return}if(password!==confirm){setError("Zadaná hesla se neshodují.");return}setLoading(true);setError("");try{await api("/auth/v1/user",{method:"PUT",token:session.access_token,body:{password}});alert("Heslo bylo úspěšně nastaveno.");onDone()}catch(err){setError(err.message)}finally{setLoading(false)}}
-  return <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4"><Card className="w-full max-w-md p-6"><div className="mb-5 w-fit rounded-2xl bg-blue-600 p-3 text-white"><KeyRound className="h-6 w-6"/></div><h1 className="text-2xl font-bold">Nastavit nové heslo</h1><p className="mb-5 mt-1 text-sm text-slate-500">Zadejte nové heslo pro svůj účet.</p><form onSubmit={save} className="space-y-4"><Field label="Nové heslo"><Input name="password" type="password" minLength="8" autoComplete="new-password" required/></Field><Field label="Potvrdit nové heslo"><Input name="confirm" type="password" minLength="8" autoComplete="new-password" required/></Field>{error&&<p className="text-sm text-red-600">{error}</p>}<Button type="submit" disabled={loading} className="w-full">{loading?<Loader2 className="h-4 w-4 animate-spin"/>:<KeyRound className="h-4 w-4"/>}Nastavit heslo</Button></form></Card></div>
+  async function save(e){e.preventDefault();const d=new FormData(e.currentTarget),password=String(d.get("password")||""),confirm=String(d.get("confirm")||"");if(password.length<8){setError("Nové heslo musí mít alespoň 8 znaků.");return}if(password!==confirm){setError("Zadaná hesla se neshodují.");return}setLoading(true);try{await api("/auth/v1/user",{method:"PUT",token:session.access_token,body:{password}});alert("Heslo bylo úspěšně nastaveno.");onDone()}catch(err){setError(err.message)}finally{setLoading(false)}}
+  return <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4"><Card className="w-full max-w-md p-6"><h1 className="text-2xl font-bold">Nastavit nové heslo</h1><form onSubmit={save} className="mt-5 space-y-4"><Field label="Nové heslo"><Input name="password" type="password" minLength="8" required/></Field><Field label="Potvrdit heslo"><Input name="confirm" type="password" minLength="8" required/></Field>{error&&<p className="text-sm text-red-600">{error}</p>}<Button type="submit" disabled={loading} className="w-full">Nastavit heslo</Button></form></Card></div>
 }
 function SetupScreen(){return <div className="flex min-h-screen items-center justify-center bg-slate-100 p-4"><Card className="w-full max-w-2xl p-6"><div className="mb-4 w-fit rounded-2xl bg-amber-100 p-3 text-amber-700"><Settings className="h-6 w-6"/></div><h1 className="text-2xl font-bold">Dokonči připojení k Supabase</h1><p className="mt-2 text-sm text-slate-500">V kořeni projektu vytvoř soubor .env.local a vlož do něj:</p><pre className="mt-5 overflow-x-auto rounded-xl bg-slate-950 p-4 text-sm text-slate-100">VITE_SUPABASE_URL=https://tvuj-projekt.supabase.co{"\n"}VITE_SUPABASE_ANON_KEY=sb_publishable_xxxxxxxxx</pre></Card></div>}
 function Button({children,className="",variant="default",type="button",...props}){const v={default:"border-blue-600 bg-blue-600 text-white hover:bg-blue-700",outline:"border-slate-300 bg-white text-slate-700 hover:bg-slate-50",ghost:"border-transparent bg-transparent text-slate-600 hover:bg-slate-100",danger:"border-red-600 bg-red-600 text-white hover:bg-red-700"};return <button type={type} className={`inline-flex h-10 items-center justify-center gap-2 rounded-lg border px-4 text-sm font-medium transition disabled:opacity-50 ${v[variant]} ${className}`} {...props}>{children}</button>}
