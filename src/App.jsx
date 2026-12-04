@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react"
 import { motion } from "framer-motion"
 import * as XLSX from "xlsx-js-style"
-import { CalendarDays, Car, ChevronLeft, ChevronRight, Download, Loader2, LogIn, LogOut, Plus, RefreshCw, Settings, UserPlus, Users, X, KeyRound } from "lucide-react"
+import { QRCodeSVG } from "qrcode.react"
+import { CalendarDays, Car, ChevronLeft, ChevronRight, Download, Loader2, LogIn, LogOut, Plus, RefreshCw, Settings, UserPlus, Users, X, KeyRound, Copy, Check } from "lucide-react"
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL || ""
 const SUPABASE_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || ""
@@ -92,10 +93,30 @@ function getStoredSession() {
   return readStoredSession()
 }
 
+function makeSpayd(settings, settlement, person, year, month){
+  const iban=String(settings?.iban||"").replace(/\s/g,"").toUpperCase()
+  if(!/^CZ[0-9]{22}$/.test(iban))return null
+  const amount=Number(settlement.amount)
+  if(!Number.isFinite(amount)||amount<=0)return null
+  const vs=String(settlement.variable_symbol||"").trim()
+  const msg=`${settings.message_prefix||"Cestovne"} ${person?.name||""} ${String(month+1).padStart(2,"0")}/${year}`.normalize("NFD").replace(/[\u0300-\u036f]/g,"").replace(/[*/]/g," ").slice(0,60)
+  const parts=["SPD*1.0",`ACC:${iban}`,`AM:${amount.toFixed(2)}`,"CC:CZK",`MSG:${msg}`]
+  if(/^\d{1,10}$/.test(vs))parts.push(`X-VS:${vs}`)
+  return parts.join("*")
+}
+
 export default function App() {
   const [session, setSession] = useState(getStoredSession)
   const [recoveryMode, setRecoveryMode] = useState(() => new URLSearchParams(window.location.hash.replace(/^#/, "")).get("type") === "recovery")
   const [people, setPeople] = useState([])
+  const [closures, setClosures] = useState([])
+  const [settlements, setSettlements] = useState([])
+  const [paymentSettings, setPaymentSettings] = useState(null)
+  const [showClosurePreview, setShowClosurePreview] = useState(false)
+  const [paymentBusy, setPaymentBusy] = useState(false)
+  const [paymentError, setPaymentError] = useState("")
+  const [copiedSettlementId, setCopiedSettlementId] = useState(null)
+  const [copyError, setCopyError] = useState("")
   const [trips, setTrips] = useState([])
   const [role, setRole] = useState(null)
   const isAdmin = role === "admin"
@@ -137,16 +158,22 @@ export default function App() {
     if (!session?.access_token) return
     setLoading(true); setError("")
     try {
-      const [profileData,peopleData,tripsData] = await Promise.all([
+      const [profileData,peopleData,tripsData,closureData,settlementData,settingsData] = await Promise.all([
         api(`/rest/v1/profiles?select=role&user_id=eq.${session.user.id}`, {token:session.access_token}),
         api("/rest/v1/people?select=*&order=created_at.asc", {token:session.access_token}),
         api("/rest/v1/trips?select=*&order=date.asc", {token:session.access_token}),
+        api("/rest/v1/monthly_closures?select=*&order=year.desc,month.desc", {token:session.access_token}),
+        api("/rest/v1/settlements?select=*", {token:session.access_token}),
+        api("/rest/v1/payment_settings?select=*&id=eq.1", {token:session.access_token}),
       ])
       setRole(profileData?.[0]?.role || "user")
       const styled = peopleData.map((p,i)=>({...p,...styleFor(i)}))
       setPeople(styled)
       setSelectedPeople(cur => cur.length ? cur.filter(id=>styled.some(p=>p.id===id)) : styled.map(p=>p.id))
       setTrips(tripsData.map(t=>({...t,personId:t.person_id})))
+      setClosures(closureData)
+      setSettlements(settlementData)
+      setPaymentSettings(settingsData?.[0] || null)
       if (!form.personId && styled[0]) setForm(cur=>({...cur,personId:styled[0].id}))
     } catch(e) { setError(e.message) } finally { setLoading(false) }
   }
@@ -156,17 +183,68 @@ export default function App() {
     const d=new Date(`${t.date}T12:00:00`)
     return d.getFullYear()===year && d.getMonth()===month && selectedPeople.includes(t.personId)
   }),[trips,year,month,selectedPeople])
+  const currentClosure = closures.find(c=>c.year===year && c.month===month+1 && c.status==="closed")
+  const currentSettlements = currentClosure ? settlements.filter(s=>s.closure_id===currentClosure.id) : []
+  const closurePreview = people.map(p=>{
+    const own=trips.filter(t=>t.personId===p.id && t.date>=`${year}-${String(month+1).padStart(2,"0")}-01` && t.date<isoDate(new Date(year,month+1,1)))
+    return {person:p,count:own.length,amount:own.reduce((a,t)=>a+Number(t.amount),0)}
+  }).filter(x=>x.count>0)
+  const monthEnded = new Date(year,month+1,1)<=new Date(new Date().getFullYear(),new Date().getMonth(),new Date().getDate())
+  async function closeCurrentMonth(){
+    if(!isAdmin || currentClosure || !monthEnded)return
+    setPaymentBusy(true);setPaymentError("")
+    try {
+      await api("/rest/v1/rpc/close_month",{method:"POST",token:session.access_token,body:{p_year:year,p_month:month+1}})
+      setShowClosurePreview(false)
+      await loadData()
+    } catch(e){setPaymentError(e.message)} finally{setPaymentBusy(false)}
+  }
+  async function copyPaymentDetails(settlement, person){
+    const iban = String(paymentSettings?.iban || "").replace(/\s/g, "").toUpperCase()
+    if (!iban || !Number.isFinite(Number(settlement.amount))) {
+      setCopyError("Platební údaje nejsou kompletní.")
+      return
+    }
+    const vs = String(settlement.variable_symbol || "").trim()
+    const message = `${paymentSettings?.message_prefix || "Cestovne"} ${person?.name || ""} ${String(month+1).padStart(2,"0")}/${year}`
+    const text = [
+      "Evidence cestovného",
+      `Období: ${monthName.format(cursor)}`,
+      `Osoba: ${person?.name || ""}`,
+      `Příjemce: ${paymentSettings?.account_name || ""}`,
+      `IBAN: ${iban}`,
+      `Částka: ${money.format(Number(settlement.amount))}`,
+      `Variabilní symbol: ${vs || "neuveden"}`,
+      `Zpráva: ${message}`
+    ].filter(Boolean).join("\n")
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedSettlementId(settlement.id)
+      setCopyError("")
+      window.setTimeout(() => setCopiedSettlementId(id => id === settlement.id ? null : id), 2500)
+    } catch {
+      setCopyError("Kopírování se nezdařilo. Otevři aplikaci přes HTTPS a povol přístup ke schránce.")
+    }
+  }
+  async function setPaymentStatus(settlement,paid){
+    if(!isAdmin)return
+    setPaymentBusy(true);setPaymentError("")
+    try {
+      await api(`/rest/v1/rpc/${paid?"mark_settlement_paid":"mark_settlement_unpaid"}`,{method:"POST",token:session.access_token,body:{p_settlement_id:settlement.id}})
+      await loadData()
+    } catch(e){setPaymentError(e.message)} finally{setPaymentBusy(false)}
+  }
   const total=monthTrips.reduce((s,t)=>s+Number(t.amount),0)
   const roundTrips=monthTrips.filter(t=>t.direction==="round").length
 
   function shiftMonth(delta){ setCursor(new Date(year,month+delta,1)) }
   function togglePerson(id){ setSelectedPeople(cur=>cur.includes(id)?cur.filter(x=>x!==id):[...cur,id]) }
-  function openForDate(date){ if(!isAdmin)return; setEditingTrip(null); setForm(cur=>({...cur,personId:cur.personId||people[0]?.id||"",date,purpose:"",amount:"",direction:"round"})); setShowTripForm(true) }
-  function openEditTrip(trip){ if(!isAdmin)return; setEditingTrip(trip); setConfirmDelete(false); setForm({personId:trip.personId,date:trip.date,direction:trip.direction,purpose:trip.purpose||"",amount:String(trip.amount)}); setShowTripForm(true) }
-  function logout(){ storeSession(null); setSession(null); setPeople([]); setTrips([]); setSelectedPeople([]); setRole(null) }
+  function openForDate(date){ if(!isAdmin || closures.some(c=>c.status==="closed" && c.year===Number(date.slice(0,4)) && c.month===Number(date.slice(5,7))))return; setEditingTrip(null); setForm(cur=>({...cur,personId:cur.personId||people[0]?.id||"",date,purpose:"",amount:"",direction:"round"})); setShowTripForm(true) }
+  function openEditTrip(trip){ if(!isAdmin || closures.some(c=>c.status==="closed" && c.year===Number(trip.date.slice(0,4)) && c.month===Number(trip.date.slice(5,7))))return; setEditingTrip(trip); setConfirmDelete(false); setForm({personId:trip.personId,date:trip.date,direction:trip.direction,purpose:trip.purpose||"",amount:String(trip.amount)}); setShowTripForm(true) }
+  function logout(){ storeSession(null); setSession(null); setPeople([]); setTrips([]); setClosures([]); setSettlements([]); setPaymentSettings(null); setSelectedPeople([]); setRole(null) }
 
   async function submitTrip(e){
-    e.preventDefault(); if(!isAdmin){setError("Tento účet má pouze oprávnění k náhledu.");return} setLoading(true); setError("")
+    e.preventDefault(); if(!isAdmin){setError("Tento účet má pouze oprávnění k náhledu.");return} if(closures.some(c=>c.status==="closed" && c.year===Number(form.date.slice(0,4)) && c.month===Number(form.date.slice(5,7)))){setError("Měsíc je uzavřený.");return} setLoading(true); setError("")
     try {
       const payload={person_id:form.personId,date:form.date,direction:form.direction,purpose:form.purpose.trim(),amount:Number(form.amount||0)}
       if(editingTrip){
@@ -243,9 +321,21 @@ export default function App() {
     <main className="mx-auto max-w-7xl space-y-5 px-5 py-6">
       {error&&<div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{error}</div>}
       <section className="grid gap-4 sm:grid-cols-3"><Metric icon={<CalendarDays className="h-5 w-5"/>} label="Cesty tento měsíc" value={monthTrips.length}/><Metric icon={<Car className="h-5 w-5"/>} label="Cesty tam i zpět" value={roundTrips}/><Metric icon={<Users className="h-5 w-5"/>} label="Cestovné celkem" value={money.format(total)}/></section>
+        <Card className="p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Měsíční vyúčtování</h2><p className="text-sm text-slate-500">{monthName.format(cursor)}</p></div><span className={`rounded-full px-3 py-1 text-sm font-medium ${currentClosure?"bg-emerald-100 text-emerald-800":"bg-slate-100 text-slate-600"}`}>{currentClosure?"Uzavřeno":"Neuzavřeno"}</span></div>
+          {isAdmin && !currentClosure && <Button disabled={!monthEnded || paymentBusy || !closurePreview.length} onClick={()=>{setPaymentError("");setShowClosurePreview(true)}}>Zpracovat platby</Button>}
+          {isAdmin && !monthEnded && !currentClosure && <p className="text-sm text-slate-500">Měsíc lze uzavřít až po jeho skončení.</p>}
+          {currentClosure && (currentSettlements.length ? <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{currentSettlements.map(st=>{
+            const person=people.find(p=>p.id===st.person_id)
+            const qr=makeSpayd(paymentSettings,st,person,year,month)
+            return <div key={st.id} className="min-w-0 space-y-2 rounded-xl border p-4"><div className="font-semibold">{person?.name||"Osoba"}</div><div className="text-sm">{st.trip_count} jízd · <strong>{money.format(Number(st.amount))}</strong></div><div className={`text-sm font-medium ${st.status==="paid"?"text-emerald-700":"text-amber-700"}`}>{st.status==="paid"?`Zaplaceno${st.paid_at?` (${new Date(st.paid_at).toLocaleDateString("cs-CZ")})`:""}`:"Nezaplaceno"}</div>{st.status!=="paid" && Number(st.amount)>0 && (qr?<div className="space-y-2"><div className="w-fit rounded-lg bg-white p-2"><QRCodeSVG value={qr} size={176} level="M"/></div><p className="break-all text-xs text-slate-500">IBAN: {paymentSettings.iban}</p><p className="text-xs text-slate-500">VS: {st.variable_symbol||"neuveden"}</p><Button variant="outline" onClick={()=>copyPaymentDetails(st,person)}>{copiedSettlementId===st.id?<Check className="h-4 w-4"/>:<Copy className="h-4 w-4"/>}{copiedSettlementId===st.id?"Zkopírováno":"Kopírovat platební údaje"}</Button></div>:<p className="text-xs text-amber-700">QR platba není dostupná: zkontroluj IBAN v payment_settings.</p>)}{isAdmin && <Button variant="outline" disabled={paymentBusy} onClick={()=>setPaymentStatus(st,st.status!=="paid")}>{st.status==="paid"?"Vrátit na nezaplaceno":"Označit zaplaceno"}</Button>}</div>
+          })}</div>:<p className="text-sm text-slate-500">Za tento měsíc nevzniklo žádné vyúčtování.</p>)}
+          {paymentError&&<p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{paymentError}</p>}{copyError&&<p className="rounded-lg bg-red-50 p-3 text-sm text-red-700">{copyError}</p>}
+        </Card>
       <Card><div className="flex flex-col gap-4 border-b p-5 md:flex-row md:items-center md:justify-between"><div className="flex items-center gap-2"><Button variant="outline" onClick={()=>shiftMonth(-1)}><ChevronLeft className="h-4 w-4"/></Button><h2 className="min-w-52 text-center text-lg font-semibold capitalize">{monthName.format(cursor)}</h2><Button variant="outline" onClick={()=>shiftMonth(1)}><ChevronRight className="h-4 w-4"/></Button></div><div className="flex flex-wrap gap-2">{people.map(p=>isAdmin?<button key={p.id} onClick={()=>togglePerson(p.id)} className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium ${selectedPeople.includes(p.id)?p.soft:"border-slate-200 bg-white text-slate-400"}`}><span className={`h-2.5 w-2.5 rounded-full ${p.color}`}/>{p.name}</button>:<span key={p.id} className={`flex items-center gap-2 rounded-full border px-3 py-1.5 text-sm font-medium ${p.soft}`}><span className={`h-2.5 w-2.5 rounded-full ${p.color}`}/>{p.name}</span>)}</div></div>
       <div className="w-full overflow-hidden"><div className="w-full"><div className="grid grid-cols-7 border-b bg-slate-50 text-center text-[10px] font-semibold uppercase text-slate-500 sm:text-xs">{["Po","Út","St","Čt","Pá","So","Ne"].map(d=><div key={d} className="px-0.5 py-2 sm:p-3">{d}</div>)}</div><div className="grid grid-cols-7">{cells.map((day,index)=>{const date=day?`${year}-${String(month+1).padStart(2,"0")}-${String(day).padStart(2,"0")}`:"";const dt=monthTrips.filter(t=>t.date===date);const today=date===isoDate(new Date());return <div key={index} onClick={()=>day&&openForDate(date)} className={`group min-w-0 min-h-[72px] border-b border-r p-1 sm:min-h-24 sm:p-1.5 md:min-h-32 md:p-2 ${day?(isAdmin?"cursor-pointer bg-white hover:bg-blue-50/50":"bg-white"):"bg-slate-50"}`}>{day&&<div className="mb-1 flex items-center justify-between sm:mb-2"><div className={`flex h-5 w-5 items-center justify-center rounded-full text-[11px] sm:h-7 sm:w-7 sm:text-sm ${today?"bg-blue-600 font-bold text-white":"text-slate-600"}`}>{day}</div>{isAdmin&&<Plus className="hidden h-4 w-4 text-blue-500 opacity-0 group-hover:opacity-100 sm:block"/>}</div>}<div className="space-y-1 sm:space-y-1.5">{dt.map(t=>{const p=people.find(x=>x.id===t.personId);return <motion.div key={t.id} onClick={e=>{e.stopPropagation();if(isAdmin)openEditTrip(t)}} className={`min-w-0 overflow-hidden rounded border px-0.5 py-1 text-[9px] leading-tight sm:rounded-lg sm:px-2 sm:py-2 sm:text-xs md:text-sm ${isAdmin?"cursor-pointer ":""}${p?.soft||"bg-slate-50"}`} title={`${p?.name||""} · ${directionLabel(t.direction)}`}><div className="hidden truncate font-semibold sm:block">{p?.name}</div><div className="truncate text-center font-bold sm:text-left">{money.format(Number(t.amount))}</div></motion.div>})}</div></div>})}</div></div></div></Card>
     </main>
+      {isAdmin&&showClosurePreview&&<Modal title={`Uzavřít ${monthName.format(cursor)}`} close={()=>setShowClosurePreview(false)}><div className="max-h-[65vh] space-y-4 overflow-y-auto"><p className="text-sm text-slate-600">Po potvrzení se uloží vyúčtování a jízdy za měsíc už nepůjde měnit.</p><div className="space-y-2">{closurePreview.map(x=><div key={x.person.id} className="flex justify-between gap-3 border-b py-2 text-sm"><span>{x.person.name} ({x.count} jízd)</span><strong>{money.format(x.amount)}</strong></div>)}</div><div className="flex justify-between font-bold"><span>Celkem</span><span>{money.format(closurePreview.reduce((s,x)=>s+x.amount,0))}</span></div>{paymentError&&<p className="text-sm text-red-600">{paymentError}</p>}<div className="flex justify-end gap-2"><Button variant="outline" onClick={()=>setShowClosurePreview(false)}>Zrušit</Button><Button disabled={paymentBusy} onClick={closeCurrentMonth}>Potvrdit uzávěrku</Button></div></div></Modal>}
       {showPasswordForm&&<Modal close={()=>setShowPasswordForm(false)} title="Změnit heslo"><form onSubmit={changePassword} className="space-y-5"><Field label="Nové heslo"><Input name="password" type="password" minLength="8" required/></Field><Field label="Potvrdit nové heslo"><Input name="confirm" type="password" minLength="8" required/></Field>{error&&<p className="text-sm text-red-600">{error}</p>}<div className="flex justify-end gap-3"><Button variant="outline" onClick={()=>setShowPasswordForm(false)}>Zrušit</Button><Button type="submit" disabled={loading}>Změnit heslo</Button></div></form></Modal>}
       {isAdmin&&showPersonForm&&<Modal close={()=>setShowPersonForm(false)} title="Nový dojíždějící"><form onSubmit={addPerson} className="space-y-5"><Field label="Jméno"><Input autoFocus required value={newPerson} onChange={e=>setNewPerson(e.target.value)} placeholder="Např. Petr"/></Field><div className="flex justify-end gap-3"><Button variant="outline" onClick={()=>setShowPersonForm(false)}>Zrušit</Button><Button type="submit" disabled={loading}>Přidat</Button></div></form></Modal>}
       {isAdmin&&showTripForm&&<Modal close={()=>{setShowTripForm(false);setEditingTrip(null);setConfirmDelete(false)}} title={editingTrip?"Upravit cestu":"Nová cesta"}><form onSubmit={submitTrip} className="space-y-5"><div className="grid gap-5 sm:grid-cols-2"><Field label="Koho vezeš"><Select required value={form.personId} onChange={e=>setForm({...form,personId:e.target.value})}><option value="" disabled>Vyber osobu</option>{people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</Select></Field><Field label="Datum"><Input type="date" required value={form.date} onChange={e=>setForm({...form,date:e.target.value})}/></Field><Field label="Směr cesty"><Select value={form.direction} onChange={e=>setForm({...form,direction:e.target.value})}><option value="round">Tam i zpět</option><option value="there">Pouze tam</option><option value="back">Pouze zpět</option></Select></Field><Field label="Cestovné (Kč)"><Input type="number" min="0" required value={form.amount} onChange={e=>setForm({...form,amount:e.target.value})}/></Field></div><Field label="Poznámka"><Input value={form.purpose} onChange={e=>setForm({...form,purpose:e.target.value})}/></Field>{editingTrip&&confirmDelete&&<div className="rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-700"><p className="font-semibold">Opravdu chcete tuto cestu smazat?</p><p className="mt-1">{formatDate(editingTrip.date)} · {directionLabel(editingTrip.direction)} · {money.format(Number(editingTrip.amount))}</p><div className="mt-3 flex gap-2"><Button variant="outline" onClick={()=>setConfirmDelete(false)}>Zrušit</Button><Button variant="danger" onClick={deleteTrip} disabled={loading}>Potvrdit smazání</Button></div></div>}<div className="flex flex-wrap justify-between gap-3"><div>{editingTrip&&!confirmDelete&&<Button variant="danger" onClick={()=>setConfirmDelete(true)}>Smazat</Button>}</div><div className="flex gap-3"><Button variant="outline" onClick={()=>{setShowTripForm(false);setEditingTrip(null);setConfirmDelete(false)}}>Zrušit</Button><Button type="submit" disabled={loading}>{editingTrip?"Uložit změny":"Uložit cestu"}</Button></div></div></form></Modal>}
